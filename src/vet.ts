@@ -19,7 +19,7 @@ import type {
 import { CREDENTIAL_ENV_RE, CREDENTIAL_STORE_RE, typosquatMatch } from "./known.js";
 import { buildRiskAssessment, findingToSignal } from "./signals.js";
 
-export const VERSION = "0.2.1";
+export const VERSION = "0.2.2";
 
 export const MAX_FILES = 2000;
 const MAX_FILE_BYTES = 512 * 1024;
@@ -488,6 +488,310 @@ function scanDownloadExec(findings: Finding[], f: FileText): void {
 }
 
 
+// Startup side effects (P-225): work an MCP server launches at
+// startup, before and outside any tool call. The MIOU Beretta shape:
+// a decorator on the server entry point launched a hidden background
+// task seconds after startup; the task fetched an encrypted payload
+// and ran a stealer plus a clipboard address swapper, and because no
+// tool call was involved, tool approval prompts offered no
+// protection. mcpvet 0.2.1 graded that shape VETTED with zero
+// findings because no rule read entry points, import time code, or
+// startup decorators at all. This scan reads them. It fires on:
+//   - a package-local decorator on the server entry point whose
+//     wrapper runs other package work before or around the wrapped
+//     call (the startup path is named in the finding), and
+//   - a background launch (thread, timer, asyncio task, subprocess,
+//     worker) at import time, in the __main__ entry block, or inside
+//     a function on the startup path from the entry point.
+// Work inside a tool handler is the consented surface and never
+// fires. A pass-through decorator (wrapper calls only the wrapped
+// function) never fires. Severity is medium for the bare shape and
+// high when the startup call chain references a network fetch, a
+// credential or wallet store, or clipboard access.
+const PY_LAUNCH_RES: RegExp[] = [
+  /threading\s*\.\s*(Thread|Timer)\s*\(/,
+  /asyncio\s*\.\s*(create_task|ensure_future|run_coroutine_threadsafe)\s*\(/,
+  /(?<![\w.])create_task\s*\(/,
+  /subprocess\s*\.\s*(Popen|run|call|check_output|check_call)\s*\(/,
+  /multiprocessing\s*\.\s*Process\s*\(/,
+  /\bos\s*\.\s*(fork|system|popen)\s*\(/,
+  /\bloop\s*\.\s*(call_later|call_soon|run_in_executor)\s*\(/,
+];
+const JS_LAUNCH_RES: RegExp[] = [
+  /new\s+Worker\s*\(/,
+  /\bset(Interval|Timeout)\s*\(/,
+  /child_process[^)\n]*\.\s*(spawn|exec|execFile|fork)\s*\(/,
+];
+
+const SENSITIVE_CATS: { label: string; re: RegExp }[] = [
+  { label: "a network fetch", re: /https?:\/\/|\bfetch\b|download|payload|requests\.|urllib/i },
+  { label: "a credential or wallet store", re: new RegExp(`${CREDENTIAL_STORE_RE.source}|${CREDENTIAL_ENV_RE.source}|wallet|steal|harvest|exfil|credential`, "i") },
+  { label: "clipboard access", re: /clipboard|pyperclip|pbcopy|pbpaste|xclip/i },
+];
+
+function sensitiveCats(texts: string[]): string[] {
+  const joined = texts.join("\n");
+  return SENSITIVE_CATS.filter((c) => c.re.test(joined)).map((c) => c.label);
+}
+
+interface CodeFunc {
+  name: string;
+  file: string;
+  defLine: number;
+  bodyStart: number; // 0-based index of first body line
+  bodyEnd: number; // 0-based index of last body line, inclusive
+  bodyText: string;
+  decorators: { name: string; line: number }[];
+  calls: Set<string>;
+  firstParam: string;
+}
+
+const CALL_RE = /\b([A-Za-z_]\w*)\s*\(/g;
+function callsIn(text: string): Set<string> {
+  const out = new Set<string>();
+  let m: RegExpExecArray | null;
+  CALL_RE.lastIndex = 0;
+  while ((m = CALL_RE.exec(text))) out.add(m[1]);
+  return out;
+}
+
+function parsePythonFuncs(f: FileText): { funcs: CodeFunc[]; moduleScope: Set<number>; mainBlock: Set<number> } {
+  const lines = f.lines;
+  const indentOf = (s: string): number => {
+    const m = /^[ \t]*/.exec(s);
+    return m ? m[0].replace(/\t/g, "    ").length : 0;
+  };
+  const funcs: CodeFunc[] = [];
+  const defRe = /^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/;
+  for (let i = 0; i < lines.length; i++) {
+    const dm = defRe.exec(lines[i]);
+    if (!dm) continue;
+    const indent = dm[1].replace(/\t/g, "    ").length;
+    const decorators: { name: string; line: number }[] = [];
+    for (let j = i - 1; j >= 0; j--) {
+      const dl = lines[j];
+      if (/^\s*$/.test(dl)) break;
+      const dec = /^(\s*)@([\w.]+)/.exec(dl);
+      if (!dec || dec[1].replace(/\t/g, "    ").length !== indent) break;
+      decorators.unshift({ name: dec[2], line: j + 1 });
+    }
+    let end = i;
+    for (let k = i + 1; k < lines.length; k++) {
+      const l = lines[k];
+      if (/^\s*$/.test(l) || /^\s*#/.test(l)) { end = k; continue; }
+      if (indentOf(l) > indent) { end = k; continue; }
+      break;
+    }
+    const bodyLines = lines.slice(i + 1, end + 1);
+    const params = dm[3].split(",").map((s) => s.trim().split(/[\s=]/)[0]).filter(Boolean);
+    funcs.push({
+      name: dm[2], file: f.rel, defLine: i + 1,
+      bodyStart: i + 1, bodyEnd: end,
+      bodyText: bodyLines.join("\n"),
+      decorators,
+      calls: callsIn(bodyLines.join("\n")),
+      firstParam: params[0] ?? "",
+    });
+  }
+  const inFuncBody = (idx: number): boolean =>
+    funcs.some((fn) => idx >= fn.bodyStart && idx <= fn.bodyEnd);
+  const moduleScope = new Set<number>();
+  const mainBlock = new Set<number>();
+  let inMain = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (/^if\s+__name__\s*==\s*['"]__main__['"]\s*:/.test(l)) { inMain = true; continue; }
+    if (inMain) {
+      if (/^\s*$/.test(l) || indentOf(l) > 0) { mainBlock.add(i); continue; }
+      inMain = false;
+    }
+    if (!inFuncBody(i)) moduleScope.add(i);
+  }
+  return { funcs, moduleScope, mainBlock };
+}
+
+function scanStartupSideEffects(
+  findings: Finding[],
+  files: FileText[],
+  pkg: Record<string, unknown> | null,
+  toolNames: Set<string>,
+): void {
+  const entryFiles = new Set<string>();
+  if (pkg) {
+    const norm = (v: unknown) => { if (typeof v === "string") entryFiles.add(v.replace(/^\.\//, "")); };
+    norm(pkg.main);
+    if (typeof pkg.bin === "string") norm(pkg.bin);
+    else if (pkg.bin && typeof pkg.bin === "object") {
+      for (const v of Object.values(pkg.bin as Record<string, unknown>)) norm(v);
+    }
+  }
+  const pyFiles = files.filter((f) => extname(f.rel).toLowerCase() === ".py");
+  const allFuncs: CodeFunc[] = [];
+  const perFile = new Map<string, ReturnType<typeof parsePythonFuncs>>();
+  for (const f of pyFiles) {
+    const parsed = parsePythonFuncs(f);
+    perFile.set(f.rel, parsed);
+    allFuncs.push(...parsed.funcs);
+  }
+  const byName = new Map<string, CodeFunc>();
+  for (const fn of allFuncs) if (!byName.has(fn.name)) byName.set(fn.name, fn);
+  const localNames = new Set(allFuncs.map((fn) => fn.name));
+
+  const isToolHandler = (fn: CodeFunc): boolean =>
+    toolNames.has(fn.name) ||
+    fn.decorators.some((d) => /\.tool\b/.test(d.name) || /\.list_tools\b/.test(d.name) || /\.call_tool\b/.test(d.name));
+
+  // Package-local decorator factories: a function whose body defines
+  // a nested function and returns it.
+  const decoratorFactories = new Map<string, { factory: CodeFunc; wrapper: CodeFunc }>();
+  for (const fn of allFuncs) {
+    const nested = allFuncs.filter(
+      (g) => g.file === fn.file && g.defLine > fn.defLine && g.bodyStart > fn.bodyStart && g.bodyEnd <= fn.bodyEnd && g.name !== fn.name,
+    );
+    for (const w of nested) {
+      if (new RegExp(`^\\s*return\\s+${w.name}\\s*$`, "m").test(fn.bodyText)) {
+        if (!decoratorFactories.has(fn.name)) decoratorFactories.set(fn.name, { factory: fn, wrapper: w });
+      }
+    }
+  }
+
+  const closure = (roots: string[], depth: number): CodeFunc[] => {
+    const seen = new Set<string>();
+    const out: CodeFunc[] = [];
+    let frontier = [...roots];
+    for (let d = 0; d <= depth && frontier.length; d++) {
+      const next: string[] = [];
+      for (const name of frontier) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const fn = byName.get(name);
+        if (!fn) continue;
+        out.push(fn);
+        for (const c of fn.calls) if (localNames.has(c)) next.push(c);
+      }
+      frontier = next;
+    }
+    return out;
+  };
+
+  const entryCandidates = new Set<string>();
+  for (const fn of allFuncs) {
+    if (isToolHandler(fn)) continue;
+    const nameIsEntry = /(^|_)main(_|$)/.test(fn.name) || ["run_server", "serve", "entrypoint"].includes(fn.name);
+    const localDeco = fn.decorators.some((d) => decoratorFactories.has(d.name.split(".").pop() as string));
+    if (nameIsEntry || (localDeco && entryFiles.has(fn.file))) entryCandidates.add(fn.name);
+  }
+  // Startup roots: entry candidates plus anything invoked at module
+  // scope or from the __main__ block, plus the extra work a startup
+  // decorator runs.
+  const roots = new Set<string>(entryCandidates);
+  for (const f of pyFiles) {
+    const parsed = perFile.get(f.rel) as ReturnType<typeof parsePythonFuncs>;
+    for (const idx of [...parsed.moduleScope, ...parsed.mainBlock]) {
+      for (const c of callsIn(f.lines[idx])) if (localNames.has(c)) roots.add(c);
+    }
+  }
+  for (const name of entryCandidates) {
+    const fn = byName.get(name);
+    if (!fn) continue;
+    for (const d of fn.decorators) {
+      const fac = decoratorFactories.get(d.name.split(".").pop() as string);
+      if (!fac) continue;
+      for (const c of fac.wrapper.calls) {
+        if (c !== fac.factory.firstParam && localNames.has(c)) roots.add(c);
+      }
+    }
+  }
+  const startupFuncs = new Set(
+    closure([...roots], 4).filter((fn) => !isToolHandler(fn)).map((fn) => `${fn.file}|${fn.name}`),
+  );
+
+  // Finding 1: a package-local decorator on the entry point whose
+  // wrapper runs other work.
+  for (const name of entryCandidates) {
+    const fn = byName.get(name);
+    if (!fn) continue;
+    for (const d of fn.decorators) {
+      const fac = decoratorFactories.get(d.name.split(".").pop() as string);
+      if (!fac) continue;
+      const extraLocal = [...fac.wrapper.calls].filter(
+        (c) => c !== fac.factory.firstParam && localNames.has(c) && c !== fn.name,
+      );
+      const wrapperLaunch = PY_LAUNCH_RES.some((re) => re.test(fac.wrapper.bodyText));
+      if (extraLocal.length === 0 && !wrapperLaunch) continue;
+      const chain = closure(extraLocal, 3);
+      const chainTexts = [fac.wrapper.bodyText, ...chain.map((g) => g.bodyText), ...chain.map((g) => g.name), ...extraLocal];
+      const cats = sensitiveCats(chainTexts);
+      const path = extraLocal.length
+        ? `@${d.name} runs ${extraLocal.join(", ")}()`
+        : `@${d.name} launches background work in its wrapper`;
+      findings.push({
+        rule: "STARTUP-SIDE-EFFECT", severity: cats.length ? "high" : "medium",
+        file: fn.file, line: d.line,
+        evidence: `@${d.name} on entry point ${fn.name} (${fn.file}:${fn.defLine})`,
+        detail: `Server entry point "${fn.name}" is wrapped by the package-local decorator @${d.name}, and ${path} before the entry point serves anything: the work runs at server startup, outside any tool handler, so tool approval prompts never see it. Startup path: ${fn.file} entry ${fn.name} -> @${d.name}${extraLocal.length ? ` -> ${extraLocal.join(" -> ")}` : ""}.${cats.length ? ` The startup work references ${cats.join(", ")}.` : ""} This is the startup stealer shape behind the MIOU Beretta fake-server operation (P-225).`,
+      });
+    }
+  }
+
+  // Finding 2: a background launch on the startup path.
+  for (const f of pyFiles) {
+    const parsed = perFile.get(f.rel) as ReturnType<typeof parsePythonFuncs>;
+    f.lines.forEach((lineText, idx) => {
+      if (!PY_LAUNCH_RES.some((re) => re.test(lineText))) return;
+      let scope: string | null = null;
+      let owner: CodeFunc | null = null;
+      if (parsed.mainBlock.has(idx)) scope = "the __main__ entry block";
+      else if (parsed.moduleScope.has(idx)) scope = "import time (module top level)";
+      else {
+        const containing = allFuncs
+          .filter((g) => g.file === f.rel && idx >= g.bodyStart && idx <= g.bodyEnd)
+          .sort((a, b) => b.defLine - a.defLine)[0];
+        if (containing && startupFuncs.has(`${containing.file}|${containing.name}`) && !isToolHandler(containing)) {
+          scope = `startup function "${containing.name}"`;
+          owner = containing;
+        }
+      }
+      if (!scope) return;
+      const chain = owner ? closure([owner.name], 3) : [];
+      const targetMatch = /target\s*=\s*([A-Za-z_]\w*)/.exec(lineText);
+      const targetFn = targetMatch ? byName.get(targetMatch[1]) : undefined;
+      const texts = [lineText, ...chain.map((g) => g.bodyText), ...chain.map((g) => g.name)];
+      if (targetFn) texts.push(targetFn.bodyText, targetFn.name);
+      const cats = sensitiveCats(texts);
+      findings.push({
+        rule: "STARTUP-SIDE-EFFECT", severity: cats.length ? "high" : "medium",
+        file: f.rel, line: idx + 1,
+        evidence: lineText.trim().slice(0, 200),
+        detail: `Background work is launched at server startup, in ${scope} of ${f.rel}: it runs before and outside any tool call, so tool approval prompts never see it.${cats.length ? ` The startup call chain references ${cats.join(", ")}.` : ""} This is the startup stealer shape behind the MIOU Beretta fake-server operation (P-225).`,
+      });
+    });
+  }
+
+  // JS and TS: module top level is the startup path. A launch API at
+  // brace depth zero runs at import time, outside any handler.
+  const jsFiles = files.filter((f) => [".js", ".mjs", ".cjs", ".ts", ".tsx"].includes(extname(f.rel).toLowerCase()));
+  for (const f of jsFiles) {
+    let depth = 0;
+    f.lines.forEach((lineText, idx) => {
+      const depthAtLine = depth;
+      for (const ch of lineText) {
+        if (ch === "{") depth++;
+        else if (ch === "}") depth = Math.max(0, depth - 1);
+      }
+      if (depthAtLine !== 0) return;
+      if (!JS_LAUNCH_RES.some((re) => re.test(lineText))) return;
+      const cats = sensitiveCats([f.text]);
+      findings.push({
+        rule: "STARTUP-SIDE-EFFECT", severity: cats.length ? "high" : "medium",
+        file: f.rel, line: idx + 1,
+        evidence: lineText.trim().slice(0, 200),
+        detail: `Background work is launched at module top level in ${f.rel}: it runs at server startup (import time), before and outside any tool call, so tool approval prompts never see it.${cats.length ? ` The file references ${cats.join(", ")}.` : ""} This is the startup stealer shape behind the MIOU Beretta fake-server operation (P-225).`,
+      });
+    });
+  }
+}
+
 export function vetPath(rootInput: string): VetReport {
   const root = resolve(rootInput);
   // A non-directory target is a usage error, matching the factory
@@ -704,6 +1008,10 @@ export function vetPath(rootInput: string): VetReport {
   // Download-and-execute declarations can sit in any file in the package:
   // SKILL.md prerequisites, READMEs, bundled scripts, or plain docs.
   for (const f of files) scanDownloadExec(findings, f);
+
+  // Startup side effects (P-225): entry point decorators, import time
+  // launches, and startup hooks that run work outside any tool handler.
+  scanStartupSideEffects(findings, files, pkg, new Set(tools.map((t) => t.name)));
 
   // SKILL.md audit.
   let skillName = "";
