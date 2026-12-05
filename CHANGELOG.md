@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.2 (2026-12-05)
+
+Security flywheel cycle 31 fix (ledger P-225): mcpvet gains a startup side effect rule for the MIOU Beretta fake-server shape.
+
+- New rule STARTUP-SIDE-EFFECT: work an MCP server launches at startup, before and outside any tool call. It fires on a package-local decorator on the server entry point whose wrapper runs other package work before or around the wrapped call, and on a background launch (thread, timer, asyncio task, subprocess, worker) at import time, in the __main__ entry block, or inside a function on the startup path from the entry point. The finding names the startup path (entry point, decorator, and the work it runs). Severity is medium for the bare shape and high when the startup call chain references a network fetch, a credential or wallet store, or clipboard access, so the verdict floors at REVIEW.
+- Why: the MIOU operation (Apiiro, 2026-11-26) planted fake MCP servers disguised as crypto trading tools; a decorator on the main server function launched a hidden background task at startup, which fetched an encrypted payload and ran the Beretta infostealer plus a clipboard address swapper. Tool approval prompts offered no protection because no tool call was involved. mcpvet 0.2.1 graded an inert reconstruction of that shape VETTED with zero findings; 0.2.2 grades it REVIEW with one STARTUP-SIDE-EFFECT finding at high.
+- Negative controls: work launched inside a tool handler is the consented surface and never fires; a pass-through decorator (wrapper calls only the wrapped function) never fires; a plain entry point with tools that run only on call stays VETTED with zero findings.
+- Tests: new test/p225.test.ts (5 tests, red first on 0.2.1 code) covers the decorator stealer shape at high with the startup path named, the benign control at VETTED with zero findings, an import time thread launch, a thread launch inside a tool handler (no finding), and a pass-through entry point decorator (no finding). All pre-existing tests pass unchanged.
+
 ## 0.2.1 (2026-10-25)
 
 Risk score hardening plus the first dedicated edge case suite for the 0.2.0 signal, fingerprint, and hashing surfaces.
